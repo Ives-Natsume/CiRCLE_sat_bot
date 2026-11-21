@@ -1,0 +1,44 @@
+[Unit]
+Description=Rinko Frontend V2 (Official QQ Bot Webhook)
+After=network-online.target rinko-backend.service
+Wants=rinko-backend.service
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+
+WorkingDirectory=@APP_ROOT@
+Environment=RINKO_CONFIG=@APP_ROOT@/config/rinko.toml
+ExecStart=@APP_ROOT@/target/release/rinko-frontend-qq
+
+Restart=on-failure
+RestartSec=5s
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rinko-frontend-qq
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@APP_ROOT@/var/qq-state
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

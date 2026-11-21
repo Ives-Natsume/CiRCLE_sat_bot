@@ -1,0 +1,12 @@
+[package]
+name = "rinko-proto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+prost = { workspace = true }
+tonic = { workspace = true }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-build = { workspace = true }
