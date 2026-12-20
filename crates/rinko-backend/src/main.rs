@@ -41,11 +41,14 @@ async fn main() -> Result<()> {
         DashboardRenderer::from_assets_dir(&cfg.assets_dir)
             .with_history_hours(cfg.amsat.report_retention_hours),
     );
-    let commands = Arc::new(CommandRegistry::new(
-        Arc::clone(&store),
-        Arc::clone(&renderer),
-        Arc::clone(&media),
-    ));
+    let commands = Arc::new(
+        CommandRegistry::new(
+            Arc::clone(&store),
+            Arc::clone(&renderer),
+            Arc::clone(&media),
+        )
+        .with_refresh_interval(cfg.amsat.refresh_interval_secs),
+    );
 
     let cancel = CancellationToken::new();
     let cancel_on_signal = cancel.clone();
@@ -74,7 +77,10 @@ async fn main() -> Result<()> {
             store: Arc::clone(&store),
         });
         let listener = TcpListener::bind(http_addr).await?;
-        tracing::info!("Built-in media HTTP server listening on http://{}", http_addr);
+        tracing::info!(
+            "Built-in media HTTP server listening on http://{}",
+            http_addr
+        );
         let http_cancel = cancel.clone();
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, router)

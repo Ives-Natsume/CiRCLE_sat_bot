@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rinko_amsat::{Outcome, SatRecord};
 use rinko_proto::v1::{
     CommandManifest, CommandSpec, EventReply, ImageBlock, MediaRef, ReplyBlock, TextBlock,
@@ -19,6 +19,7 @@ pub struct CommandRegistry {
     store: Arc<RinkoStore>,
     renderer: Arc<DashboardRenderer>,
     media: Arc<MediaStore>,
+    stale_after_secs: u64,
 }
 
 impl CommandRegistry {
@@ -31,7 +32,30 @@ impl CommandRegistry {
             store,
             renderer,
             media,
+            stale_after_secs: 3600,
         }
+    }
+
+    pub fn with_refresh_interval(mut self, seconds: u64) -> Self {
+        self.stale_after_secs = seconds.saturating_mul(3).max(3600);
+        self
+    }
+
+    pub(crate) fn stale_notice(
+        &self,
+        updated_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let Some(last) = updated_at else {
+            return Some("Stale AMSAT cache: last sync unknown.".into());
+        };
+        let age = (now - last).num_seconds().max(0) as u64;
+        (age >= self.stale_after_secs).then(|| {
+            format!(
+                "Stale AMSAT cache: last sync {}.",
+                last.format("%Y-%m-%d %H:%M UTC")
+            )
+        })
     }
 
     pub fn manifest(&self) -> CommandManifest {
@@ -108,11 +132,11 @@ impl CommandRegistry {
             Outcome::Hits(hits) => {
                 let records: Vec<&SatRecord> = hits.iter().map(|h| h.entry).collect();
                 let now = Utc::now();
-                let fallback_text = format_text_summary(&records, now);
+                let mut fallback_text = format_text_summary(&records, now);
 
                 // Pull up to 3 recent (24h) serious intel entries linked to these satellites.
                 let sat_keys: Vec<String> = records.iter().map(|r| r.key.encode()).collect();
-                let ticker = match self
+                let mut ticker = match self
                     .store
                     .query_serious_intel(now - Duration::hours(24), sat_keys, 3)
                     .await
@@ -135,6 +159,15 @@ impl CommandRegistry {
                     }
                 };
 
+                // The rendered strip participates in the cache key.
+                if let Some(notice) = self.stale_notice(snap.updated_at, now) {
+                    fallback_text = format!("{notice}\n{fallback_text}");
+                    ticker = vec![TickerEntry {
+                        text: notice,
+                        source_label: "Rinko".into(),
+                        timestamp_label: String::new(),
+                    }];
+                }
                 let cache_key =
                     self.renderer
                         .cache_key(query, snap.generation, &records, &ticker, now);
@@ -256,6 +289,25 @@ mod tests {
         let renderer = Arc::new(DashboardRenderer::new(Path::new("../../assets/fonts")));
         let media = Arc::new(MediaStore::new(dir.path().join("media"), None).unwrap());
         let reg = CommandRegistry::new(Arc::clone(&store), renderer, media);
+        let now = Utc::now();
+        assert!(
+            reg.stale_notice(Some(now - Duration::minutes(59)), now)
+                .is_none()
+        );
+        assert!(
+            reg.stale_notice(Some(now - Duration::hours(1)), now)
+                .is_some()
+        );
+        let reg = reg.with_refresh_interval(3600);
+        assert!(
+            reg.stale_notice(Some(now - Duration::hours(2)), now)
+                .is_none()
+        );
+        assert!(
+            reg.stale_notice(Some(now - Duration::hours(3)), now)
+                .is_some()
+        );
+        assert!(reg.stale_notice(None, now).is_some());
 
         let reply = reg.handle_text("/q ISS").await;
         assert!(!reply.success);

@@ -87,7 +87,9 @@ impl RinkoBackend for BackendGrpcService {
             ready,
             sat_generation: snap.generation,
             message: if ready {
-                "ready".to_string()
+                self.commands
+                    .stale_notice(snap.updated_at, chrono::Utc::now())
+                    .unwrap_or_else(|| "ready".to_string())
             } else {
                 "initializing".to_string()
             },
@@ -115,7 +117,7 @@ mod tests {
     async fn grpc_handle_event_and_get_media_round_trip() {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(RinkoStore::open(&dir.path().join("rinko.db")).unwrap());
-        let now = Utc::now();
+        let now = Utc::now() - chrono::Duration::hours(2);
         let rec = SatRecord {
             key: SatKey::parse_encoded("iss#fm"),
             primary_label: "ISS_[FM]".into(),
@@ -168,8 +170,13 @@ mod tests {
             .await
             .unwrap();
 
-        let health = client.check_health(HealthRequest {}).await.unwrap().into_inner();
+        let health = client
+            .check_health(HealthRequest {})
+            .await
+            .unwrap()
+            .into_inner();
         assert!(health.alive && health.ready);
+        assert!(health.message.contains("Stale AMSAT cache"));
         assert_eq!(health.sat_generation, 1);
 
         let manifest = client
@@ -203,6 +210,7 @@ mod tests {
             _ => panic!("expected image block"),
         };
         let asset_id = img.media.as_ref().unwrap().asset_id.clone();
+        assert!(img.fallback_text.contains(&health.message));
 
         let media_resp = client
             .get_media(GetMediaRequest { asset_id })
