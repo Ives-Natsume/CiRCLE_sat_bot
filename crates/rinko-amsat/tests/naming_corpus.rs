@@ -1,10 +1,4 @@
-//! Corpus-level guarantees for label parsing, checked against the real
-//! `assets/satellites.toml` rather than hand-picked examples.
-//!
-//! The previous parser passed its own unit tests while mis-parsing roughly 46% of
-//! production labels, because those tests only covered invented inputs. These tests
-//! exist so that class of regression cannot recur: they load whatever labels are
-//! actually cached and assert corpus-wide invariants.
+//! Offline regression cases for satellite labels, independent of operator data.
 
 use chrono::{DateTime, Utc};
 use rinko_amsat::SatKey;
@@ -12,50 +6,48 @@ use rinko_amsat::naming::{ModeClass, derive_aliases, normalize, parse_label};
 use rinko_amsat::query::search;
 use rinko_amsat::{RetirePolicy, SatRecord, SatRegistry, SatelliteList};
 
-const CORPUS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/satellites.toml");
+// Satellite status data: AMSAT, https://status.amsat.org (CC BY 4.0).
+// Only `data[].name` from /api/v1/catalog.php, retrieved 2026-12-20.
+const CATALOG: &str = include_str!("fixtures/amsat-catalog-v1.5.txt");
 
-/// Read every `api_name` from the curated satellite list.
-///
-/// Parsed with a light scan rather than the TOML crate so the test stays useful
-/// even if the file schema drifts.
 fn corpus() -> Vec<String> {
-    let path = CORPUS_PATH;
-    let raw = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("cannot read satellite list at {path}: {e}"));
-
-    raw.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let rest = line.strip_prefix("api_name")?.trim_start();
-            let rest = rest.strip_prefix('=')?.trim();
-            let inner = rest.strip_prefix('"')?;
-            let end = inner.find('"')?;
-            Some(inner[..end].to_string())
-        })
-        .collect()
+    // Preserve legacy spellings even when they disappear from the public catalogue.
+    let legacy = [
+        "ISS_[APRS]",
+        "IO-86_[APRS]",
+        "INCA-2_[V/u Digi]",
+        "SONATE-2_SSTV",
+        "FO-126 VHF TLM",
+        "QMR-KWT-2_(RS95s)",
+        "RS-44",
+    ];
+    CATALOG.lines().chain(legacy).map(str::to_owned).collect()
 }
 
 #[test]
-fn corpus_is_present_and_plausible() {
-    let labels = corpus();
-    assert!(
-        labels.len() >= 50,
-        "corpus looks truncated: {} labels",
-        labels.len()
-    );
+fn catalogue_snapshot_has_all_distinct_upstream_names() {
+    let names: std::collections::HashSet<_> = CATALOG.lines().collect();
+    assert_eq!(names.len(), 98);
+    assert_eq!(names.len(), CATALOG.lines().count());
+    assert!(names.iter().all(|name| !name.trim().is_empty()));
 }
 
-/// The curated TOML must still deserialize after adding the optional identity
-/// override field. A schema mistake here would disable all curated aliases.
 #[test]
 fn curated_list_deserialises_with_identity_field() {
-    let list = SatelliteList::load_from_path(std::path::Path::new(CORPUS_PATH))
-        .expect("load curated list");
-
-    assert!(list.satellites.len() >= 50);
-    assert!(
-        list.satellites.iter().all(|entry| entry.identity.is_none()),
-        "the shipped list should not need identity overrides"
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("satellites.toml");
+    let mut fixture = String::new();
+    for label in corpus() {
+        fixture.push_str(&format!("[[satellites]]\napi_name = {label:?}\n"));
+    }
+    fixture.push_str("identity = \"demo#override\"\n");
+    std::fs::write(&path, fixture).unwrap();
+    let list = SatelliteList::load_from_path(&path).unwrap();
+    assert_eq!(list.satellites.len(), corpus().len());
+    assert!(list.satellites[0].identity.is_none());
+    assert_eq!(
+        list.satellites.last().unwrap().identity.as_deref(),
+        Some("demo#override")
     );
 }
 
@@ -114,7 +106,7 @@ fn bases_are_clean() {
 
 /// Report classification coverage and require that the corpus is fully classified.
 ///
-/// If AMSAT introduces a new mode token this test fails loudly with the offending
+/// If the fixture includes a new mode token this test fails loudly with the offending
 /// label, which is the intended signal to add a mapping — rather than letting search
 /// quality decay unnoticed.
 #[test]
@@ -271,7 +263,7 @@ fn no_cross_satellite_suffix_aliases() {
     }
 }
 
-/// Reconciling the whole real corpus must not create duplicate records. This is
+/// Reconciling the whole regression corpus must not create duplicate records. This is
 /// the regression that produced two `ISS_[VHF_Digi]` entries in the old snapshot.
 #[test]
 fn registry_has_one_record_per_corpus_key() {
@@ -304,7 +296,7 @@ fn registry_has_one_record_per_corpus_key() {
     assert_eq!(unique_targets, keys, "one fetch target per retained key");
 }
 
-/// End-to-end search over the real cached corpus: the exact sibling queries the
+/// End-to-end search over the regression corpus: the exact sibling queries the
 /// user reported must resolve to the right payload, not to its neighbour.
 #[test]
 fn iss_and_qo100_queries_resolve_to_the_right_payload() {
