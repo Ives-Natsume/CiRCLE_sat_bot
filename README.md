@@ -1,114 +1,42 @@
-# Rinko - Multi-Platform Bot Framework
+# Rinko Bot V2
 
-Cargo Workspace 项目，包含前后端通信的完整解决方案。
+Rinko serves amateur satellite status queries through a Rust gRPC backend and an official QQ bot frontend. Use `/q ISS` for one satellite, `/q fm` for a mode, or `/help` for commands and data credits.
 
-## 项目结构
+Generate local PNG previews with `cargo run --locked -p rinko-backend --example render_preview`. The output is written to `var/previews/`.
 
-```
-rinko/
-├── Cargo.toml              # Workspace 配置
-├── proto/                  # Protocol Buffers 定义
-│   └── bot.proto
-├── rinko-common/           # 共享库
-│   ├── src/
-│   │   ├── proto/          # 生成的 proto 代码
-│   │   ├── types.rs        # 共享类型 (Platform)
-│   │   └── lib.rs
-│   └── build.rs            # Proto 编译脚本
-├── rinko-frontend/         # 前端服务
-│   ├── src/
-│   │   ├── frontend/       # QQ/Telegram 等平台接入
-│   │   ├── backend/        # gRPC 客户端
-│   │   ├── config.rs
-│   │   └── main.rs
-│   └── config.toml
-└── rinko-backend/          # 后端服务
-    ├── src/
-    │   ├── service.rs      # gRPC 服务端
-    │   ├── config.rs
-    │   └── main.rs
-    └── config.toml
+## Build and run
+
+Use a recent stable Rust toolchain with edition 2024 support. Run from the repository root.
+
+```sh
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+cp -n config/rinko.example.toml config/rinko.toml
+./target/release/rinko-backend
 ```
 
-## 快速开始
+The backend defaults to loopback gRPC on port 50051. Configure the QQ credentials and webhook separately before starting `./target/release/rinko-frontend-qq`. Keep credentials out of version control. The [example configuration](config/rinko.example.toml) and [systemd templates](deploy/systemd) describe the two processes.
 
-### 1. 构建整个 workspace
+The example uses `media_upload_mode = "get_media_multipart"`. The frontend retrieves PNGs over gRPC and uploads them to QQ. For URL uploads, set `media_upload_mode = "url"`, enable `[backend.media_http]`, and set `public_base_url` to the public HTTPS address of `/media` served through your reverse proxy. QQ must be able to fetch that URL. If upload fails, users receive a text summary.
 
-```bash
-cd rinko
-cargo build --workspace --release
-```
+## AMSAT synchronization
 
-### 2. 分别编译
+One backend refreshes the [AMSAT catalog and reports](https://status.amsat.org/api/v1/overview.php) for all users. Queries read the last committed SQLite snapshot in memory. They never trigger upstream requests.
 
-```bash
-# 只编译前端
-cargo build -p rinko-frontend --release
+- The catalog is due every six hours. If unavailable, the backend uses cached identities or the curated satellite list.
+- By default successful refreshes run 15 minutes apart, measured from the start of each cycle. The minimum interval is 300 seconds. A failed report refresh doubles the delay up to eight times the configured interval.
+- Each cycle reads a complete rolling window of 48 hours, following pages of up to 500 reports. Set `report_retention_hours` to change the window. Legacy `cold_start_hours`, `gap_fill_hours` and `incremental_hours` are ignored.
+- An incomplete, invalid, empty or entirely unmappable report window leaves the previous snapshot in place. A successful replacement includes late observations and removes superseded reports.
+- Check the backend logs for page counts, last successful sync, latest observation and last change to report contents. A ready backend can serve cached data during an upstream outage. After three missed intervals (at least one hour), the gRPC health message and query results warn that the snapshot is stale. This measures synchronization age, independent of when a satellite was last heard.
 
-# 只编译后端
-cargo build -p rinko-backend --release
-```
+Satellite status data: AMSAT, https://status.amsat.org
 
-### 3. 运行服务
+Reports are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See [third-party notices](THIRD_PARTY_NOTICES.md) for processing details.
 
-**启动后端（gRPC 服务器）：**
-```bash
-cd rinko-backend
-cargo run --release
-```
+The offline naming tests use only the `name` fields from the [public catalogue](https://status.amsat.org/api/v1/catalog.php). To update the fixture, save the names one per line in `crates/rinko-amsat/tests/fixtures/`, check the count against `meta.count`, and review changes in parsed modes and identities before updating the expected count.
 
-**启动前端（QQ Bot Webhook）：**
-```bash
-cd rinko-frontend
-cargo run --release
-```
+## Private deployment files
 
-## 架构特点
+The systemd files in `deploy/systemd` are templates. Substitute `@SERVICE_USER@` and `@SERVICE_GROUP@` with the local service account and group. Set `@APP_ROOT@` to the absolute installation directory, without a trailing slash. Remove the `.in` suffix from the rendered unit. Create the writable directories listed in each unit before starting it. Keep rendered units and secrets outside version control.
 
-✅ **共享类型定义** - `rinko-common` 提供统一的 proto 类型  
-✅ **独立部署** - 前后端可分别编译和部署  
-✅ **类型安全** - Proto 定义自动同步，编译时保证类型一致  
-✅ **自动重连** - 前端支持运行时连接/断线重连  
-✅ **gRPC 通信** - 高性能、跨语言的 RPC 框架  
-
-## 依赖管理
-
-所有版本在 workspace `Cargo.toml` 中统一管理：
-
-```toml
-[workspace.dependencies]
-tokio = { version = "1.49.0", features = ["full"] }
-tonic = "0.12.3"
-# ...
-```
-
-子项目中使用：
-```toml
-[dependencies]
-tokio = { workspace = true }
-rinko-common = { path = "../rinko-common" }
-```
-
-## 开发指南
-
-### 修改 Proto 定义
-
-1. 编辑 `proto/bot.proto`
-2. 运行 `cargo build -p rinko-common` 生成新代码
-3. 前后端自动使用最新定义
-
-### 添加新平台
-
-1. 在 `proto/bot.proto` 添加 Platform 枚举值
-2. 在 `rinko-common/src/types.rs` 更新转换逻辑
-3. 在 `rinko-frontend/src/frontend/` 添加新平台模块
-
-### 测试
-
-```bash
-# 测试所有项目
-cargo test --workspace
-
-# 测试特定项目
-cargo test -p rinko-backend
-```
+Two local files under the configured assets directory are optional. Without `satellites.toml`, the backend uses the AMSAT catalog or the existing database. A new installation needs one successful catalog and report sync to serve queries. Without `quotes.toml`, the renderer displays a generic UTC note when there is no news. Keep private copies backed up separately from Git.

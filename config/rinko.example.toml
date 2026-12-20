@@ -1,0 +1,53 @@
+# Rinko Bot V2 统一配置示例
+# 每个进程只反序列化自己需要的配置节，支持通过 RINKO_CONFIG 指定路径，
+# 并支持 RINKO_LOG_LEVEL、RINKO_BACKEND_STATE_DIR 等环境变量覆盖。
+
+[logging]
+level = "info"
+
+[backend]
+# 运行态目录（SQLite 数据库 rinko.db 所在目录；systemd 对应 StateDirectory）
+state_dir = "./var/state"
+# 可清理缓存目录（渲染 PNG 缓存；systemd 对应 CacheDirectory）
+cache_dir = "./var/cache"
+# 只读资产目录（satellites.toml、quotes.toml、字体）
+assets_dir = "./assets"
+
+[backend.grpc]
+host = "127.0.0.1"
+port = 50051
+
+[backend.media_http]
+enabled = false
+host = "127.0.0.1"
+port = 50080
+# public_base_url = "https://media.example.com/media"
+
+[backend.amsat]
+refresh_interval_secs = 900
+# Complete rolling window, 1–720 hours. Catalogue refreshes every 6 hours.
+report_retention_hours = 48
+retire_after_hours = 72
+retire_min_consecutive_misses = 3
+# asrtu_api_url = "https://example.com/asrtu"
+
+[backend.intel]
+enabled = false
+x_feed_base_url = "http://127.0.0.1:5010"
+# x_feed_read_token_file = "./secrets/feed.token"
+poll_interval_secs = 120
+allowed_handles = ["AMSAT", "ARISS_Intl"]
+
+[frontends.qq]
+listen_host = "127.0.0.1"
+listen_port = 3110
+webhook_path = "/webhook"
+backend_grpc_url = "http://127.0.0.1:50051"
+frontend_id = "qq-primary"
+state_dir = "./var/qq-state"
+ack_mode = "http_204"
+# 使用 gRPC 下载图片并分片上传；如改用 "url"，请配置可公开访问的 media_http.public_base_url。
+media_upload_mode = "get_media_multipart"
+request_timeout_secs = 20
+# app_id = ""
+# client_secret = ""
