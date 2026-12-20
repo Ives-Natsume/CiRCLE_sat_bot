@@ -1,6 +1,6 @@
 pub mod migrations;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -327,6 +327,27 @@ fn commit_sat_and_publish(
 
     let next_gen = current_gen + 1;
     let now_str = now.to_rfc3339();
+    let new_reports = report_contents(&registry);
+    let latest_report_at = new_reports
+        .iter()
+        .map(|(_, _, reported_at, _, _)| *reported_at)
+        .max();
+    let reports_changed = new_reports != report_contents(&snapshot.load().registry);
+    let reports_changed_at = if reports_changed {
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('sat_reports_changed_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now_str],
+        )?;
+        Some(now_str.clone())
+    } else {
+        tx.query_row(
+            "SELECT value FROM meta WHERE key = 'sat_reports_changed_at'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    };
 
     // Replace satellite tables atomically within this transaction.
     tx.execute("DELETE FROM satellite_overlays", [])?;
@@ -424,8 +445,35 @@ fn commit_sat_and_publish(
         updated_at: Some(now),
         registry,
     }));
+    tracing::info!(
+        generation = next_gen,
+        last_successful_sync_at = %now,
+        report_data_changed_at = reports_changed_at.as_deref(),
+        latest_report_at = ?latest_report_at,
+        "Published AMSAT report timestamps"
+    );
 
     Ok(next_gen)
+}
+
+fn report_contents(
+    registry: &SatRegistry,
+) -> HashSet<(&SatKey, &str, DateTime<Utc>, ReportStatus, &str)> {
+    registry
+        .records()
+        .iter()
+        .flat_map(|record| {
+            record.reports.iter().map(|report| {
+                (
+                    &record.key,
+                    report.callsign.as_str(),
+                    report.reported_at,
+                    report.status,
+                    report.grid_square.as_str(),
+                )
+            })
+        })
+        .collect()
 }
 
 fn read_sat_generation_tx(tx: &Transaction<'_>) -> Result<u64> {
@@ -962,6 +1010,75 @@ mod tests {
             assert_eq!(rec.overlays.len(), 1);
             store.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn report_change_time_tracks_contents_across_restarts() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("rinko.db");
+        let now = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+        let mut records = sample_registry(now).records().to_vec();
+        records[0].reports.push(AmsatReport {
+            callsign: "W1AW".into(),
+            reported_at: now - chrono::TimeDelta::hours(1),
+            status: ReportStatus::Yellow,
+            grid_square: "FN31".into(),
+        });
+
+        let store = RinkoStore::open(&db_path).unwrap();
+        store
+            .commit_sat_registry(0, SatRegistry::from_records(records.clone()), now)
+            .await
+            .unwrap();
+        store.shutdown().await;
+
+        let store = RinkoStore::open(&db_path).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        let reports_changed_at = || {
+            let value: String = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'sat_reports_changed_at'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            parse_utc(&value).unwrap()
+        };
+        assert_eq!(reports_changed_at(), now);
+
+        let synced_at = now + chrono::TimeDelta::minutes(10);
+        records[0].last_fetch_at = Some(synced_at);
+        records[0].last_fetch_ok = false;
+        records[0].reports.reverse();
+        store
+            .commit_sat_registry(1, SatRegistry::from_records(records.clone()), synced_at)
+            .await
+            .unwrap();
+        assert_eq!(store.current_sat_snapshot().updated_at, Some(synced_at));
+        assert_eq!(reports_changed_at(), now);
+
+        let corrected_at = synced_at + chrono::TimeDelta::minutes(10);
+        records[0].reports[0].grid_square = "FN32".into();
+        store
+            .commit_sat_registry(2, SatRegistry::from_records(records), corrected_at)
+            .await
+            .unwrap();
+        assert_eq!(reports_changed_at(), corrected_at);
+
+        let pruned_at = corrected_at + chrono::TimeDelta::hours(48);
+        assert!(
+            store
+                .commit_sat_registry(2, SatRegistry::new(), pruned_at)
+                .await
+                .is_err()
+        );
+        assert_eq!(reports_changed_at(), corrected_at);
+        store
+            .commit_sat_registry(3, SatRegistry::new(), pruned_at)
+            .await
+            .unwrap();
+        assert_eq!(reports_changed_at(), pruned_at);
+        store.shutdown().await;
     }
 
     #[tokio::test]
