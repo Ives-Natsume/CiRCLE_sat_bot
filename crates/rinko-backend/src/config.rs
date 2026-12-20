@@ -103,12 +103,6 @@ impl Default for MediaHttpConfig {
 pub struct AmsatConfig {
     #[serde(default = "default_refresh_interval_secs")]
     pub refresh_interval_secs: u64,
-    #[serde(default = "default_cold_start_hours")]
-    pub cold_start_hours: u64,
-    #[serde(default = "default_gap_fill_hours")]
-    pub gap_fill_hours: u64,
-    #[serde(default = "default_incremental_hours")]
-    pub incremental_hours: u64,
     #[serde(default = "default_report_retention_hours")]
     pub report_retention_hours: i64,
     #[serde(default = "default_retire_after_hours")]
@@ -123,9 +117,6 @@ impl Default for AmsatConfig {
     fn default() -> Self {
         Self {
             refresh_interval_secs: default_refresh_interval_secs(),
-            cold_start_hours: default_cold_start_hours(),
-            gap_fill_hours: default_gap_fill_hours(),
-            incremental_hours: default_incremental_hours(),
             report_retention_hours: default_report_retention_hours(),
             retire_after_hours: default_retire_after_hours(),
             retire_min_consecutive_misses: default_retire_min_misses(),
@@ -233,11 +224,11 @@ impl BackendFileConfig {
                 bail!("backend.media_http.public_base_url must start with http:// or https://");
             }
         }
-        if self.backend.amsat.refresh_interval_secs < 30 {
-            bail!("backend.amsat.refresh_interval_secs must be >= 30");
+        if self.backend.amsat.refresh_interval_secs < 300 {
+            bail!("backend.amsat.refresh_interval_secs must be >= 300");
         }
-        if self.backend.amsat.report_retention_hours <= 0 {
-            bail!("backend.amsat.report_retention_hours must be > 0");
+        if !(1..=720).contains(&self.backend.amsat.report_retention_hours) {
+            bail!("backend.amsat.report_retention_hours must be in 1..=720");
         }
         if self.backend.amsat.retire_after_hours <= 0 {
             bail!("backend.amsat.retire_after_hours must be > 0");
@@ -294,15 +285,6 @@ fn default_media_port() -> u16 {
 fn default_refresh_interval_secs() -> u64 {
     900
 }
-fn default_cold_start_hours() -> u64 {
-    24
-}
-fn default_gap_fill_hours() -> u64 {
-    6
-}
-fn default_incremental_hours() -> u64 {
-    2
-}
 fn default_report_retention_hours() -> i64 {
     48
 }
@@ -344,11 +326,29 @@ assets_dir = "/srv/rinko/assets"
 
         let cfg = BackendFileConfig::load_from_path(f.path()).unwrap();
         assert_eq!(cfg.logging.level, "debug");
-        assert_eq!(cfg.backend.db_path(), PathBuf::from("/srv/rinko/state/rinko.db"));
+        assert_eq!(
+            cfg.backend.db_path(),
+            PathBuf::from("/srv/rinko/state/rinko.db")
+        );
         assert_eq!(
             cfg.backend.satellites_toml_path(),
             PathBuf::from("/srv/rinko/assets/satellites.toml")
         );
+    }
+
+    #[test]
+    fn amsat_respects_api_limits_and_accepts_legacy_window_settings() {
+        let mut cfg: BackendFileConfig = toml::from_str(
+            "[backend.amsat]\ncold_start_hours = 24\ngap_fill_hours = 6\nincremental_hours = 2",
+        )
+        .unwrap();
+        assert_eq!(cfg.backend.amsat.report_retention_hours, 48);
+        cfg.backend.amsat.refresh_interval_secs = 299;
+        assert!(cfg.validate().is_err());
+        cfg.backend.amsat.refresh_interval_secs = 300;
+        assert!(cfg.validate().is_ok());
+        cfg.backend.amsat.report_retention_hours = 721;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

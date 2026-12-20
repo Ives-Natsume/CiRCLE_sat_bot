@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use rinko_amsat::api_client::{SatelliteScraper, batch_fetch_satellites};
+use rinko_amsat::api_client::AmsatClient;
 use rinko_amsat::{RetirePolicy, SatelliteList};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -12,7 +12,7 @@ use crate::config::AmsatConfig;
 use crate::media::MediaStore;
 use crate::store::RinkoStore;
 
-const BATCH_DELAY_MS: u64 = 200;
+const CATALOGUE_HOURS: i64 = 6;
 const MEDIA_CLEANUP_INTERVAL_SECS: u64 = 1800;
 
 /// Single-flight background scheduler for AMSAT refreshes and media eviction.
@@ -23,6 +23,7 @@ pub struct AmsatScheduler {
     satellites_toml_path: PathBuf,
     last_good_curated: Mutex<Option<SatelliteList>>,
     refresh_guard: Mutex<()>,
+    client: AmsatClient,
 }
 
 impl AmsatScheduler {
@@ -39,6 +40,7 @@ impl AmsatScheduler {
             satellites_toml_path,
             last_good_curated: Mutex::new(None),
             refresh_guard: Mutex::new(()),
+            client: AmsatClient::new(),
         }
     }
 
@@ -47,27 +49,32 @@ impl AmsatScheduler {
         let amsat_task = Arc::clone(&self);
         let amsat_cancel = cancel.clone();
         tokio::spawn(async move {
-            let mut is_first = true;
+            let interval = amsat_task.cfg.refresh_interval_secs.max(300);
+            // Avoid re-polling immediately after a service restart.
+            let initial_delay = amsat_task
+                .store
+                .current_sat_snapshot()
+                .updated_at
+                .map(|last| {
+                    interval.saturating_sub((Utc::now() - last).num_seconds().max(0) as u64)
+                })
+                .unwrap_or(0);
+            let mut delay = Duration::from_secs(initial_delay);
+            let mut failures = 0u32;
             loop {
-                let snap = amsat_task.store.current_sat_snapshot();
-                let hours = amsat_task.compute_fetch_hours(&snap, Utc::now(), is_first);
-
-                match amsat_task.run_once(hours).await {
-                    Ok(_) => {
-                        is_first = false;
-                    }
-                    Err(e) => {
-                        tracing::error!("AMSAT refresh cycle failed: {:#}", e);
-                    }
-                }
-
                 tokio::select! {
-                    _ = amsat_cancel.cancelled() => {
-                        tracing::info!("AMSAT scheduler stopping");
-                        break;
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(amsat_task.cfg.refresh_interval_secs)) => {}
+                    _ = amsat_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(delay) => {}
                 }
+                let started = tokio::time::Instant::now();
+                match amsat_task.run_once().await {
+                    Ok(_) => failures = 0,
+                    Err(e) => {
+                        failures = (failures + 1).min(3);
+                        tracing::error!("AMSAT refresh failed, retaining previous snapshot: {e:#}");
+                    }
+                }
+                delay = next_delay(Duration::from_secs(interval), started.elapsed(), failures);
             }
         });
 
@@ -96,7 +103,7 @@ impl AmsatScheduler {
     /// Execute one single-flight refresh cycle:
     /// all network I/O happens outside SQLite transactions, and the resulting
     /// registry is committed atomically before publishing to `ArcSwap`.
-    pub async fn run_once(&self, fetch_hours: u64) -> anyhow::Result<u64> {
+    async fn run_once(&self) -> anyhow::Result<u64> {
         let _singleflight = self.refresh_guard.lock().await;
         let now = Utc::now();
 
@@ -105,128 +112,51 @@ impl AmsatScheduler {
         let expected_gen = current_snap.generation;
         let mut next_registry = current_snap.registry.clone();
 
-        let scraper = SatelliteScraper::new();
-        let policy = RetirePolicy {
-            retire_after_hours: self.cfg.retire_after_hours,
-            min_consecutive_misses: self.cfg.retire_min_consecutive_misses,
-        };
-
-        let mut catalogue_ok = false;
-        match scraper.fetch_labels().await {
-            Ok(labels) if !labels.is_empty() => {
-                catalogue_ok = true;
-                let outcome =
-                    next_registry.reconcile_upstream(&labels, curated.as_ref(), policy, now);
-                tracing::info!(
-                    upstream_count = labels.len(),
-                    added = outcome.drift.added.len(),
-                    retired = outcome.drift.retired.len(),
-                    reactivated = outcome.drift.reactivated.len(),
-                    "Reconciled upstream AMSAT catalogue"
-                );
-            }
-            Ok(_) => {
-                tracing::warn!(
-                    "Upstream AMSAT catalogue returned empty; preserving existing state"
-                );
-                if let Some(list) = curated.as_ref() {
-                    next_registry.apply_curated_only(list);
+        let last_catalogue = next_registry
+            .records()
+            .iter()
+            .filter_map(|record| record.last_seen_upstream_at)
+            .max();
+        let due = last_catalogue
+            .is_none_or(|last| now - last >= chrono::Duration::hours(CATALOGUE_HOURS));
+        if due {
+            match self.client.fetch_labels().await {
+                Ok(labels) if !labels.is_empty() => {
+                    let policy = RetirePolicy {
+                        retire_after_hours: self.cfg.retire_after_hours,
+                        min_consecutive_misses: self.cfg.retire_min_consecutive_misses,
+                    };
+                    let outcome =
+                        next_registry.reconcile_upstream(&labels, curated.as_ref(), policy, now);
+                    tracing::info!(
+                        upstream_count = labels.len(),
+                        added = outcome.drift.added.len(),
+                        retired = outcome.drift.retired.len(),
+                        "Reconciled AMSAT catalogue"
+                    );
                 }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Upstream AMSAT catalogue fetch failed ({}); preserving existing state",
-                    e
-                );
-                if let Some(list) = curated.as_ref() {
-                    next_registry.apply_curated_only(list);
-                }
-            }
-        }
-
-        // Fetch reports carrying original (SatKey, api_name) so identity overrides
-        // never misroute reports.
-        let targets = next_registry.fetch_targets();
-        let mut fetched_ok = 0usize;
-        let mut fetched_err = 0usize;
-        if !targets.is_empty() {
-            let results = batch_fetch_satellites(&targets, fetch_hours, BATCH_DELAY_MS).await;
-            for item in results {
-                match item.result {
-                    Ok(reports) => {
-                        fetched_ok += 1;
-                        next_registry.merge_reports_for_key(&item.key, reports, true, now);
-                    }
-                    Err(e) => {
-                        fetched_err += 1;
-                        tracing::debug!(
-                            key = %item.key.encode(),
-                            api_name = %item.api_name,
-                            "AMSAT report fetch failed: {}",
-                            e
-                        );
-                        next_registry.merge_reports_for_key(&item.key, Vec::new(), false, now);
+                result => {
+                    tracing::warn!(error = ?result.err(), "AMSAT catalogue unavailable, keeping cached identities");
+                    if let Some(list) = curated.as_ref() {
+                        next_registry.apply_curated_only(list);
                     }
                 }
             }
+        } else if let Some(list) = curated.as_ref() {
+            next_registry.apply_curated_only(list);
         }
 
-        if !catalogue_ok && !targets.is_empty() && fetched_ok == 0 {
-            anyhow::bail!(
-                "entire AMSAT refresh cycle failed (catalogue unavailable, 0/{} report fetches succeeded); preserving existing snapshot generation {}",
-                targets.len(),
-                expected_gen
-            );
-        }
-
-        // ASRTU (AO-123) telemetry API is currently migrating; temporarily disabled.
-        // Re-enable once the upstream endpoint stabilizes.
-        if self.cfg.asrtu_api_url.is_some() {
-            tracing::debug!(
-                "ASRTU telemetry API is temporarily disabled during upstream migration"
-            );
-        }
-
-        next_registry.prune_reports(now, self.cfg.report_retention_hours);
-
-        let new_gen = self
-            .store
-            .commit_sat_registry(expected_gen, next_registry, now)
-            .await?;
-        tracing::info!(
-            generation = new_gen,
-            fetch_hours,
-            fetched_ok,
-            fetched_err,
-            "Published AMSAT snapshot"
-        );
-        Ok(new_gen)
-    }
-
-    fn compute_fetch_hours(
-        &self,
-        snap: &rinko_amsat::SatSnapshot,
-        now: chrono::DateTime<Utc>,
-        is_first: bool,
-    ) -> u64 {
-        let retention = self.cfg.report_retention_hours.max(1) as u64;
-        if snap.is_empty() {
-            return self.cfg.cold_start_hours.max(1);
-        }
-        let elapsed_hours = snap
-            .updated_at
-            .map(|t| ((now - t).num_seconds().max(0) as u64).div_ceil(3600))
-            .unwrap_or(self.cfg.gap_fill_hours);
-        // Add 1h overlap to absorb late reports and minor clock skew.
-        let needed = elapsed_hours.saturating_add(1);
-        let floor = if is_first {
-            self.cfg.gap_fill_hours
-        } else {
-            self.cfg.incremental_hours
-        };
-        needed
-            .max(floor)
-            .min(retention.max(self.cfg.cold_start_hours))
+        let hours = self.cfg.report_retention_hours;
+        let reports = tokio::time::timeout(
+            Duration::from_secs(120),
+            self.client.fetch_reports(hours as u64),
+        )
+        .await??;
+        let completed = Utc::now();
+        next_registry.replace_report_window(reports, curated.as_ref(), completed, hours)?;
+        self.store
+            .commit_sat_registry(expected_gen, next_registry, completed)
+            .await
     }
 
     async fn load_curated_or_last_good(&self) -> Option<SatelliteList> {
@@ -247,5 +177,28 @@ impl AmsatScheduler {
                 self.last_good_curated.lock().await.clone()
             }
         }
+    }
+}
+
+fn next_delay(interval: Duration, elapsed: Duration, failures: u32) -> Duration {
+    if failures > 0 {
+        return interval.saturating_mul(1 << failures);
+    }
+    // Time normal polls from their start. Skip missed ticks after an overrun.
+    interval.checked_sub(elapsed).unwrap_or(interval)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_duration_does_not_shift_normal_poll_cadence() {
+        let interval = Duration::from_secs(900);
+        let work = Duration::from_millis(3891);
+        assert_eq!(work + next_delay(interval, work, 0), interval);
+        assert_eq!(next_delay(interval, work, 1), interval * 2);
+        assert_eq!(next_delay(interval, work, 3), interval * 8);
+        assert_eq!(next_delay(interval, interval * 2, 0), interval);
     }
 }

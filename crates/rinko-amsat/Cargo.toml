@@ -8,7 +8,6 @@ authors.workspace = true
 anyhow = { workspace = true }
 chrono = { workspace = true }
 reqwest = { workspace = true }
-scraper = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 strsim = { workspace = true }

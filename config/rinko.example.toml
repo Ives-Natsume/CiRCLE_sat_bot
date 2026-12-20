@@ -25,9 +25,7 @@ port = 50080
 
 [backend.amsat]
 refresh_interval_secs = 900
-cold_start_hours = 48
-gap_fill_hours = 6
-incremental_hours = 2
+# Complete rolling window, 1–720 hours. Catalogue refreshes every 6 hours.
 report_retention_hours = 48
 retire_after_hours = 72
 retire_min_consecutive_misses = 3
