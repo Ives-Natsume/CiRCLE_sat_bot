@@ -149,8 +149,7 @@ impl RinkoStore {
                             limit,
                             reply,
                         } => {
-                            let _ =
-                                reply.send(query_serious_intel(&conn, since, &sat_keys, limit));
+                            let _ = reply.send(query_serious_intel(&conn, since, &sat_keys, limit));
                         }
                         StoreCommand::Shutdown { reply } => {
                             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -698,15 +697,17 @@ fn read_cursor(conn: &Connection, source: &str, consumer_id: &str) -> Result<Opt
         },
     )
     .optional()?
-    .map(|(source, consumer_id, instance_id, cursor_value, updated_at)| {
-        Ok(SyncCursor {
-            source,
-            consumer_id,
-            instance_id,
-            cursor_value,
-            updated_at: parse_utc(&updated_at)?,
-        })
-    })
+    .map(
+        |(source, consumer_id, instance_id, cursor_value, updated_at)| {
+            Ok(SyncCursor {
+                source,
+                consumer_id,
+                instance_id,
+                cursor_value,
+                updated_at: parse_utc(&updated_at)?,
+            })
+        },
+    )
     .transpose()
 }
 
@@ -984,9 +985,7 @@ mod tests {
             assert_eq!(snap1.registry.records()[0].reports.len(), 1);
 
             // Stale expected_generation must fail and leave snapshot intact.
-            let stale_err = store
-                .commit_sat_registry(0, SatRegistry::new(), now)
-                .await;
+            let stale_err = store.commit_sat_registry(0, SatRegistry::new(), now).await;
             assert!(stale_err.is_err());
             assert_eq!(store.current_sat_snapshot().generation, 1);
             assert_eq!(store.current_sat_snapshot().registry.records().len(), 1);
@@ -1143,11 +1142,7 @@ mod tests {
         assert_eq!(got_cursor.cursor_value, "tweet-1");
 
         let serious = store
-            .query_serious_intel(
-                now - chrono::Duration::hours(24),
-                vec!["iss#fm".into()],
-                5,
-            )
+            .query_serious_intel(now - chrono::Duration::hours(24), vec!["iss#fm".into()], 5)
             .await
             .unwrap();
         assert_eq!(serious.len(), 1);

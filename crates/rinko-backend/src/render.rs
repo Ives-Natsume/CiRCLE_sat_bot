@@ -80,14 +80,8 @@ struct QuotesFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BottomStrip {
-    News {
-        lines: Vec<String>,
-        credit: String,
-    },
-    Quote {
-        lines: Vec<String>,
-        credit: String,
-    },
+    News { lines: Vec<String>, credit: String },
+    Quote { lines: Vec<String>, credit: String },
 }
 
 impl BottomStrip {
@@ -199,10 +193,22 @@ impl DashboardRenderer {
                 {
                     with_more
                 } else {
-                    self.fit_single_line(&base_credit, &self.sans_family, 21.0, 400, STRIP_TEXT_MAX_WIDTH)
+                    self.fit_single_line(
+                        &base_credit,
+                        &self.sans_family,
+                        21.0,
+                        400,
+                        STRIP_TEXT_MAX_WIDTH,
+                    )
                 }
             } else {
-                self.fit_single_line(&base_credit, &self.sans_family, 21.0, 400, STRIP_TEXT_MAX_WIDTH)
+                self.fit_single_line(
+                    &base_credit,
+                    &self.sans_family,
+                    21.0,
+                    400,
+                    STRIP_TEXT_MAX_WIDTH,
+                )
             };
             return BottomStrip::News { lines, credit };
         }
@@ -466,13 +472,8 @@ impl DashboardRenderer {
                     "start",
                 ));
             } else {
-                let fitted = self.fit_single_line(
-                    payload,
-                    &self.sans_family,
-                    30.0,
-                    500,
-                    HEADLINE_MAX_WIDTH,
-                );
+                let fitted =
+                    self.fit_single_line(payload, &self.sans_family, 30.0, 500, HEADLINE_MAX_WIDTH);
                 extra_headline_y += 38;
                 out.push(self.svg_text(
                     &fitted,
@@ -577,7 +578,13 @@ impl DashboardRenderer {
         end
     }
 
-    fn push_activity(&self, out: &mut Vec<String>, reports: &[&AmsatReport], now: DateTime<Utc>, y: i32) {
+    fn push_activity(
+        &self,
+        out: &mut Vec<String>,
+        reports: &[&AmsatReport],
+        now: DateTime<Utc>,
+        y: i32,
+    ) {
         let (count, statuses) = activity_summary(reports, now);
         let count_label = if count == 1 {
             "1 report".to_string()
@@ -610,16 +617,20 @@ impl DashboardRenderer {
         ));
 
         for (index, status) in statuses.iter().enumerate() {
-            let x = LEFT as f32
-                + (pitch - cell_width) as f32 / 2.0
-                + (index as i32 * pitch) as f32;
+            let x = LEFT as f32 + (pitch - cell_width) as f32 / 2.0 + (index as i32 * pitch) as f32;
             let fill = match status {
                 Some(st) => status_spec(*st).1,
                 None => EMPTY_BIN,
             };
             out.push(svg_rect(x, y + 34, cell_width, 16, fill));
             if *status == Some(ReportStatus::Orange) {
-                out.push(svg_rect(x + (cell_width - 9) as f32 / 2.0, y + 41, 9, 2, INK));
+                out.push(svg_rect(
+                    x + (cell_width - 9) as f32 / 2.0,
+                    y + 41,
+                    9,
+                    2,
+                    INK,
+                ));
             }
         }
 
@@ -893,7 +904,14 @@ impl DashboardRenderer {
         }
     }
 
-    fn fit_single_line(&self, text: &str, font: &str, size: f32, weight: u16, max_width: f32) -> String {
+    fn fit_single_line(
+        &self,
+        text: &str,
+        font: &str,
+        size: f32,
+        weight: u16,
+        max_width: f32,
+    ) -> String {
         let cleaned = normalize_whitespace(text);
         if cleaned.is_empty() {
             return String::new();
@@ -961,7 +979,11 @@ impl DashboardRenderer {
             let line = rem[..break_byte].trim_end();
             if line.is_empty() {
                 // Force at least one character to guarantee progress.
-                let first_len = rem.chars().next().map(|c| c.len_utf8()).unwrap_or(rem.len());
+                let first_len = rem
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(rem.len());
                 lines.push(rem[..first_len].to_string());
                 remaining = rem[first_len..].trim_start();
             } else {
@@ -981,7 +1003,14 @@ impl DashboardRenderer {
         lines
     }
 
-    fn find_line_break(&self, text: &str, font: &str, size: f32, weight: u16, max_width: f32) -> usize {
+    fn find_line_break(
+        &self,
+        text: &str,
+        font: &str,
+        size: f32,
+        weight: u16,
+        max_width: f32,
+    ) -> usize {
         // Collect byte indices of candidate break positions.
         let char_indices: Vec<(usize, char)> = text.char_indices().collect();
         let mut breaks: Vec<usize> = Vec::new();
@@ -998,14 +1027,12 @@ impl DashboardRenderer {
                 if idx > 0 {
                     breaks.push(idx);
                 }
-            } else if matches!(ch, '-' | '/' | '·') {
-                if next_byte < text.len() && !next_char.is_some_and(is_cjk_no_start) {
-                    breaks.push(next_byte);
-                }
-            } else if is_cjk_breakable(ch) && !is_cjk_no_end(ch) {
-                if next_byte < text.len() && !next_char.is_some_and(is_cjk_no_start) {
-                    breaks.push(next_byte);
-                }
+            } else if (matches!(ch, '-' | '/' | '·')
+                || (is_cjk_breakable(ch) && !is_cjk_no_end(ch)))
+                && next_byte < text.len()
+                && !next_char.is_some_and(is_cjk_no_start)
+            {
+                breaks.push(next_byte);
             }
         }
         breaks.sort_unstable();
@@ -1070,9 +1097,8 @@ impl DashboardRenderer {
             let width = (size.width() * scale).ceil() as u32;
             let height = (size.height() * scale).ceil() as u32;
 
-            let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or_else(|| {
-                anyhow::anyhow!("failed to allocate {}x{} pixmap", width, height)
-            })?;
+            let mut pixmap = tiny_skia::Pixmap::new(width, height)
+                .ok_or_else(|| anyhow::anyhow!("failed to allocate {}x{} pixmap", width, height))?;
             let transform = tiny_skia::Transform::from_scale(scale, scale);
             resvg::render(&tree, transform, &mut pixmap.as_mut());
 
@@ -1136,8 +1162,11 @@ fn build_mono_family(db: &fontdb::Database) -> String {
 }
 
 fn has_family(db: &fontdb::Database, name: &str) -> bool {
-    db.faces()
-        .any(|face| face.families.iter().any(|(fam, _)| fam.eq_ignore_ascii_case(name)))
+    db.faces().any(|face| {
+        face.families
+            .iter()
+            .any(|(fam, _)| fam.eq_ignore_ascii_case(name))
+    })
 }
 
 fn load_quotes_or_default(path: &Path) -> Vec<QuoteEntry> {
@@ -1202,7 +1231,11 @@ fn format_payload_badge(rec: &SatRecord) -> Option<String> {
     }
 }
 
-fn format_history_subline(rec: &SatRecord, payload_badge: Option<&str>, history_hours: i64) -> String {
+fn format_history_subline(
+    rec: &SatRecord,
+    payload_badge: Option<&str>,
+    history_hours: i64,
+) -> String {
     if rec.mode_class == ModeClass::Linear
         && payload_badge.is_some_and(|p| !p.to_ascii_lowercase().contains("linear"))
     {
@@ -1211,11 +1244,7 @@ fn format_history_subline(rec: &SatRecord, payload_badge: Option<&str>, history_
     format!("{history_hours}h report history")
 }
 
-fn eligible_reports<'a>(
-    rec: &'a SatRecord,
-    history_hours: i64,
-    now: DateTime<Utc>,
-) -> Vec<&'a AmsatReport> {
+fn eligible_reports(rec: &SatRecord, history_hours: i64, now: DateTime<Utc>) -> Vec<&AmsatReport> {
     let window = Duration::hours(history_hours.max(1));
     let mut reports: Vec<&AmsatReport> = rec
         .reports
@@ -1235,7 +1264,7 @@ fn eligible_reports<'a>(
     reports
 }
 
-fn active_overlays<'a>(rec: &'a SatRecord, now: DateTime<Utc>) -> Vec<&'a OverlayEntry> {
+fn active_overlays(rec: &SatRecord, now: DateTime<Utc>) -> Vec<&OverlayEntry> {
     let mut overlays: Vec<&OverlayEntry> = rec
         .overlays
         .iter()
@@ -1413,7 +1442,30 @@ fn is_cjk_breakable(ch: char) -> bool {
 fn is_cjk_no_start(ch: char) -> bool {
     matches!(
         ch,
-        '、' | '。' | '，' | '．' | '！' | '？' | '：' | '；' | '）' | '」' | '』' | '】' | '》' | '〉' | '…' | '—' | '·' | ',' | '.' | '!' | '?' | ':' | ';' | ')' | ']'
+        '、' | '。'
+            | '，'
+            | '．'
+            | '！'
+            | '？'
+            | '：'
+            | '；'
+            | '）'
+            | '」'
+            | '』'
+            | '】'
+            | '》'
+            | '〉'
+            | '…'
+            | '—'
+            | '·'
+            | ','
+            | '.'
+            | '!'
+            | '?'
+            | ':'
+            | ';'
+            | ')'
+            | ']'
     )
 }
 
@@ -1513,13 +1565,19 @@ mod tests {
         assert!(svg_news.contains("AMSAT status"));
         assert!(svg_news.contains("Dispatch · 24h"));
         assert!(svg_news.contains(footer));
-        assert!(svg_news.lines().any(|line| line.contains(footer) && line.contains(CREDIT_INK)));
+        assert!(
+            svg_news
+                .lines()
+                .any(|line| line.contains(footer) && line.contains(CREDIT_INK))
+        );
         assert!(!svg_news.contains("#042"));
         assert!(svg_news.contains("#F8F9F5"));
         assert!(svg_news.contains("#648FFF"));
         assert!(svg_news.contains("Telemetry · ASRTU · Repeater on · CTCSS 67.0 Hz · 8m ago"));
 
-        let png_news = renderer.render_png("ISS", 42, &[&rec], &ticker, now).unwrap();
+        let png_news = renderer
+            .render_png("ISS", 42, &[&rec], &ticker, now)
+            .unwrap();
         assert!(png_news.len() > 4096);
         assert_eq!(&png_news[..8], b"\x89PNG\r\n\x1a\n");
 
