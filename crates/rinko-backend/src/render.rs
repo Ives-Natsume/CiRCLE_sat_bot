@@ -1144,26 +1144,22 @@ fn load_quotes_or_default(path: &Path) -> Vec<QuoteEntry> {
     if !path.is_file() {
         return default_quotes();
     }
-    match std::fs::read_to_string(path)
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| toml::from_str::<QuotesFile>(&raw).ok())
-    {
-        Some(file) if !file.quotes.is_empty() => file
-            .quotes
-            .into_iter()
-            .filter(|q| !q.text.trim().is_empty())
-            .collect(),
-        _ => default_quotes(),
-    }
+        .map(|mut file| {
+            file.quotes.retain(|q| !q.text.trim().is_empty());
+            file.quotes
+        })
+        .filter(|quotes| !quotes.is_empty())
+        .unwrap_or_else(default_quotes)
 }
 
 fn default_quotes() -> Vec<QuoteEntry> {
-    vec![
-        QuoteEntry {
-            text: "All observation times are shown in UTC.".into(),
-            credit: "— Rinko".into(),
-        }
-    ]
+    vec![QuoteEntry {
+        text: "All observation times are shown in UTC.".into(),
+        credit: "— Rinko".into(),
+    }]
 }
 
 fn status_spec(status: ReportStatus) -> (&'static str, &'static str) {
@@ -1487,6 +1483,17 @@ mod tests {
                 expires_at: None,
             }],
         }
+    }
+
+    #[test]
+    fn local_quotes_are_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quotes.toml");
+        assert_eq!(load_quotes_or_default(&path), default_quotes());
+        std::fs::write(&path, r#"quotes = [{ text = " ", credit = "" }]"#).unwrap();
+        assert_eq!(load_quotes_or_default(&path), default_quotes());
+        std::fs::write(&path, r#"quotes = [{ text = "Local", credit = "Test" }]"#).unwrap();
+        assert_eq!(load_quotes_or_default(&path)[0].text, "Local");
     }
 
     #[test]

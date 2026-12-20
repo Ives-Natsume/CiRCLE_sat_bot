@@ -181,21 +181,24 @@ fn main() -> anyhow::Result<()> {
         overlays: Vec::new(),
     };
 
-    let renderer = DashboardRenderer::from_assets_dir(Path::new("assets")).with_quotes(vec![
-        QuoteEntry {
+    let renderer =
+        DashboardRenderer::from_assets_dir(Path::new("assets")).with_quotes(vec![QuoteEntry {
             text: "All observation times are shown in UTC.".into(),
             credit: "— Rinko".into(),
-        },
-    ]);
+        }]);
 
+    std::fs::create_dir_all("var/previews")?;
     let png_news = renderer.render_png("ISS / AO-123", 42, &[&iss, &ao123], &ticker, now_news)?;
-    std::fs::write("docs/ui_preview_v2.png", &png_news)?;
-    println!("Wrote docs/ui_preview_v2.png ({} bytes)", png_news.len());
+    std::fs::write("var/previews/ui_preview_v2.png", &png_news)?;
+    println!(
+        "Wrote var/previews/ui_preview_v2.png ({} bytes)",
+        png_news.len()
+    );
 
     let png_quote = renderer.render_png("SO-50 / RS-44", 43, &[&so50, &rs44], &[], now_quote)?;
-    std::fs::write("docs/ui_preview_v2_quote.png", &png_quote)?;
+    std::fs::write("var/previews/ui_preview_v2_quote.png", &png_quote)?;
     println!(
-        "Wrote docs/ui_preview_v2_quote.png ({} bytes)",
+        "Wrote var/previews/ui_preview_v2_quote.png ({} bytes)",
         png_quote.len()
     );
     Ok(())
