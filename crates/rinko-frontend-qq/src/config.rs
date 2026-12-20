@@ -286,6 +286,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn example_uses_grpc_for_media_without_a_public_url() {
+        let example = include_str!("../../../config/rinko.example.toml");
+        let config: FileConfig = toml::from_str(example).unwrap();
+        assert_eq!(
+            config.frontends.qq.media_upload_mode,
+            MediaUploadMode::GetMediaMultipart
+        );
+    }
+
+    #[test]
     fn shared_toml_and_overrides() {
         let mut config: FileConfig = toml::from_str(
             r#"

@@ -46,7 +46,8 @@ backend_grpc_url = "http://127.0.0.1:50051"
 frontend_id = "qq-primary"
 state_dir = "./var/qq-state"
 ack_mode = "http_204"
-media_upload_mode = "url"
+# 使用 gRPC 下载图片并分片上传；如改用 "url"，请配置可公开访问的 media_http.public_base_url。
+media_upload_mode = "get_media_multipart"
 request_timeout_secs = 20
 # app_id = ""
 # client_secret = ""
