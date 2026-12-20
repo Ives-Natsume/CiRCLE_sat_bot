@@ -362,6 +362,77 @@ impl SatRegistry {
         }
     }
 
+    /// Replace the complete AMSAT window, including corrections that move the
+    /// observation time. Keep identities, aliases and provider overlays intact.
+    pub fn replace_report_window(
+        &mut self,
+        reports: BTreeMap<String, Vec<AmsatReport>>,
+        curated: Option<&SatelliteList>,
+        now: DateTime<Utc>,
+        hours: i64,
+    ) -> Result<()> {
+        let overrides: HashMap<_, _> = curated
+            .into_iter()
+            .flat_map(|list| &list.satellites)
+            .filter_map(|entry| Some((entry.api_name.trim(), entry.identity_key()?)))
+            .collect();
+        let mapped_key = |name: &str| -> SatKey {
+            let label = name.trim();
+            overrides
+                .get(label)
+                .cloned()
+                .unwrap_or_else(|| SatKey::from_label(label))
+        };
+
+        // A changed or removed curated identity override would remap an active
+        // satellite's labels to another (possibly active) key. Reject the whole
+        // window before mutating anything so stale mappings cannot clear reports.
+        for record in self.active_records() {
+            let mapped = mapped_key(&record.primary_label);
+            if mapped != record.key {
+                anyhow::bail!(
+                    "curated identity mapping changed for active label {:?}: stored key {}, mapped key {}",
+                    record.primary_label,
+                    record.key,
+                    mapped
+                );
+            }
+        }
+
+        let mut grouped = HashMap::<SatKey, Vec<AmsatReport>>::new();
+        anyhow::ensure!((1..=720).contains(&hours), "invalid AMSAT window length");
+        let cutoff = now - TimeDelta::hours(hours);
+        let mut ignored_labels = 0usize;
+        let mut ignored_rows = 0usize;
+        for (name, mut rows) in reports {
+            let key = mapped_key(&name);
+            if !self.get(&key).is_some_and(|r| !r.retired) {
+                ignored_labels += 1;
+                ignored_rows += rows.len();
+                continue;
+            }
+            rows.retain(|row| row.reported_at > cutoff && row.reported_at <= now);
+            if !rows.is_empty() {
+                grouped.entry(key).or_default().append(&mut rows);
+            }
+        }
+        if ignored_labels > 0 {
+            tracing::warn!(
+                ignored_labels,
+                ignored_rows,
+                "Ignored AMSAT reports outside active catalogue"
+            );
+        }
+        anyhow::ensure!(!grouped.is_empty(), "empty or unmappable AMSAT window");
+        for record in self.records.iter_mut().filter(|record| !record.retired) {
+            let rows = grouped.remove(&record.key).unwrap_or_default();
+            record.reports.clear();
+            Self::merge_reports(record, rows, true, now);
+        }
+        self.prune_reports(now, hours);
+        Ok(())
+    }
+
     /// Merge a successful fetch by its original target key. A later report from
     /// the same station at the same instant replaces the status and any supplied
     /// grid. A failure only updates the fetch status and time.
@@ -375,6 +446,15 @@ impl SatRegistry {
         let Some(record) = self.get_mut(key) else {
             return;
         };
+        Self::merge_reports(record, reports, fetch_ok, now);
+    }
+
+    fn merge_reports(
+        record: &mut SatRecord,
+        reports: Vec<AmsatReport>,
+        fetch_ok: bool,
+        now: DateTime<Utc>,
+    ) {
         if fetch_ok {
             let stored = std::mem::take(&mut record.reports);
             let mut merged: Vec<AmsatReport> = Vec::with_capacity(stored.len() + reports.len());
@@ -533,6 +613,264 @@ mod tests {
             status,
             grid_square: "FN31".into(),
         }
+    }
+
+    #[test]
+    fn complete_window_replaces_moved_corrections_and_clears_absent_targets() {
+        let mut registry = SatRegistry::new();
+        let now = start();
+        let mut curated = SatelliteList::default();
+        curated.satellites.push(SatelliteConfigEntry {
+            api_name: FM.into(),
+            aliases: vec![],
+            identity: Some("assigned#fm".into()),
+        });
+        reconcile(&mut registry, &[FM, OTHER], Some(&curated), now);
+        let old = vec![report(now - TimeDelta::minutes(2), ReportStatus::Red)];
+        let initial = BTreeMap::from([(FM.into(), old.clone()), (OTHER.into(), old)]);
+        registry
+            .replace_report_window(initial, Some(&curated), now, 48)
+            .unwrap();
+        let before = registry.records().to_vec();
+        assert!(
+            registry
+                .replace_report_window(BTreeMap::new(), Some(&curated), now, 48)
+                .is_err()
+        );
+        assert_eq!(registry.records(), before);
+        let corrected = report(now, ReportStatus::Blue);
+        let next = BTreeMap::from([(FM.into(), vec![corrected.clone()])]);
+        registry
+            .replace_report_window(next, Some(&curated), now, 48)
+            .unwrap();
+        assert_eq!(
+            registry
+                .get(&SatKey::parse_encoded("assigned#fm"))
+                .unwrap()
+                .reports,
+            [corrected]
+        );
+        assert_eq!(
+            registry
+                .records()
+                .iter()
+                .map(|r| r.reports.len())
+                .sum::<usize>(),
+            1
+        );
+    }
+
+    #[test]
+    fn changed_or_removed_identity_overrides_reject_report_windows_before_mutation() {
+        let mut registry = SatRegistry::new();
+        let now = start();
+        let assigned = SatKey::parse_encoded("assigned#fm");
+        let curated = SatelliteList {
+            satellites: vec![SatelliteConfigEntry {
+                api_name: FM.into(),
+                aliases: vec![],
+                identity: Some(assigned.encode()),
+            }],
+        };
+        reconcile(&mut registry, &[FM, OTHER], Some(&curated), now);
+        let stored = report(now - TimeDelta::minutes(1), ReportStatus::Blue);
+        registry
+            .replace_report_window(
+                BTreeMap::from([
+                    (FM.into(), vec![stored.clone()]),
+                    (OTHER.into(), vec![stored.clone()]),
+                ]),
+                Some(&curated),
+                now,
+                48,
+            )
+            .unwrap();
+        let before = registry.records().to_vec();
+
+        let changed = SatelliteList {
+            satellites: vec![SatelliteConfigEntry {
+                api_name: FM.into(),
+                aliases: vec![],
+                identity: Some("other#fm".into()),
+            }],
+        };
+        for window in [
+            BTreeMap::from([(FM.into(), vec![report(now, ReportStatus::Red)])]),
+            // The stale mapping is rejected even when the affected label is absent.
+            BTreeMap::from([(OTHER.into(), vec![report(now, ReportStatus::Red)])]),
+        ] {
+            let err = registry
+                .replace_report_window(window, Some(&changed), now, 48)
+                .unwrap_err();
+            assert!(err.to_string().contains("identity mapping changed"));
+            assert_eq!(registry.records(), before);
+        }
+
+        let removed = registry
+            .replace_report_window(
+                BTreeMap::from([(FM.into(), vec![report(now, ReportStatus::Red)])]),
+                Some(&SatelliteList::default()),
+                now,
+                48,
+            )
+            .unwrap_err();
+        assert!(removed.to_string().contains("identity mapping changed"));
+        assert_eq!(registry.records(), before);
+        assert_eq!(registry.get(&assigned).unwrap().reports, [stored]);
+    }
+
+    #[test]
+    fn active_primary_label_mapped_to_another_active_key_is_rejected() {
+        let mut registry = SatRegistry::new();
+        let now = start();
+        let curated = SatelliteList {
+            satellites: vec![
+                SatelliteConfigEntry {
+                    api_name: FM.into(),
+                    aliases: vec![],
+                    identity: Some("assigned#fm".into()),
+                },
+                SatelliteConfigEntry {
+                    api_name: OTHER.into(),
+                    aliases: vec![],
+                    identity: Some("assigned#other".into()),
+                },
+            ],
+        };
+        reconcile(&mut registry, &[FM, OTHER], Some(&curated), now);
+        let stored = report(now, ReportStatus::Blue);
+        registry
+            .replace_report_window(
+                BTreeMap::from([(FM.into(), vec![stored.clone()])]),
+                Some(&curated),
+                now,
+                48,
+            )
+            .unwrap();
+        let before = registry.records().to_vec();
+
+        // Changing FM's override to the other active key would silently route
+        // its reports to the wrong payload and clear FM's stored reports.
+        let remapped = SatelliteList {
+            satellites: vec![
+                SatelliteConfigEntry {
+                    api_name: FM.into(),
+                    aliases: vec![],
+                    identity: Some("assigned#other".into()),
+                },
+                SatelliteConfigEntry {
+                    api_name: OTHER.into(),
+                    aliases: vec![],
+                    identity: Some("assigned#other".into()),
+                },
+            ],
+        };
+        let err = registry
+            .replace_report_window(
+                BTreeMap::from([(FM.into(), vec![report(now, ReportStatus::Red)])]),
+                Some(&remapped),
+                now,
+                48,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("identity mapping changed"));
+        assert_eq!(registry.records(), before);
+        assert_eq!(
+            registry
+                .get(&SatKey::parse_encoded("assigned#fm"))
+                .unwrap()
+                .reports,
+            [stored]
+        );
+    }
+
+    #[test]
+    fn report_window_clears_truly_absent_targets_and_ignores_new_unknown_labels() {
+        let mut registry = SatRegistry::new();
+        let now = start();
+        reconcile(&mut registry, &[FM, OTHER], None, now);
+        let old = report(now - TimeDelta::minutes(1), ReportStatus::Red);
+        registry
+            .replace_report_window(
+                BTreeMap::from([(FM.into(), vec![old.clone()]), (OTHER.into(), vec![old])]),
+                None,
+                now,
+                48,
+            )
+            .unwrap();
+
+        let fresh = report(now, ReportStatus::Yellow);
+        registry
+            .replace_report_window(
+                BTreeMap::from([
+                    (OTHER.into(), vec![fresh.clone()]),
+                    (
+                        "NEWSAT-9_[FM]".into(),
+                        vec![report(now, ReportStatus::Blue)],
+                    ),
+                ]),
+                None,
+                now,
+                48,
+            )
+            .unwrap();
+        assert!(
+            registry
+                .get(&SatKey::from_label(FM))
+                .unwrap()
+                .reports
+                .is_empty()
+        );
+        assert_eq!(
+            registry.get(&SatKey::from_label(OTHER)).unwrap().reports,
+            [fresh]
+        );
+        assert!(registry.get(&SatKey::from_label("NEWSAT-9_[FM]")).is_none());
+        assert_eq!(registry.len(), 2);
+    }
+
+    #[test]
+    fn historical_labels_are_ignored_without_rejecting_the_current_primary() {
+        let mut registry = SatRegistry::new();
+        let now = start();
+        let assigned = SatKey::parse_encoded("assigned#fm");
+        let initial = SatelliteList {
+            satellites: vec![SatelliteConfigEntry {
+                api_name: FM.into(),
+                aliases: vec![],
+                identity: Some(assigned.encode()),
+            }],
+        };
+        reconcile(&mut registry, &[FM, OTHER], Some(&initial), now);
+        let renamed_label = "AO-91 FM";
+        let renamed = SatelliteList {
+            satellites: vec![SatelliteConfigEntry {
+                api_name: renamed_label.into(),
+                aliases: vec![],
+                identity: Some(assigned.encode()),
+            }],
+        };
+        reconcile(&mut registry, &[renamed_label, OTHER], Some(&renamed), now);
+        let record = registry.get(&assigned).unwrap();
+        assert_eq!(record.primary_label, renamed_label);
+        assert_eq!(record.historical_labels, [FM]);
+
+        let fresh = report(now, ReportStatus::Blue);
+        registry
+            .replace_report_window(
+                BTreeMap::from([
+                    (renamed_label.into(), vec![fresh.clone()]),
+                    // The old label is no longer current upstream and derives a
+                    // non-active inferred key; it must be ignored, not treated as
+                    // a stale identity mismatch that blocks the whole window.
+                    (FM.into(), vec![report(now, ReportStatus::Red)]),
+                ]),
+                Some(&renamed),
+                now,
+                48,
+            )
+            .unwrap();
+        assert_eq!(registry.get(&assigned).unwrap().reports, [fresh]);
     }
 
     #[test]
