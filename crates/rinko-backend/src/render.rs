@@ -17,7 +17,11 @@ use resvg::usvg::{self, fontdb};
 use rinko_amsat::{AmsatReport, ModeClass, OverlayEntry, OverlayPayload, ReportStatus, SatRecord};
 use serde::Deserialize;
 
-const RENDER_CACHE_REVISION: &str = "v2.4-status-sheet-2";
+const RENDER_CACHE_REVISION: &str = "v2.4-status-sheet-4";
+
+pub(crate) const AMSAT_STATUS_CREDIT: &str =
+    "Satellite status data: AMSAT, https://status.amsat.org";
+pub(crate) const AMSAT_STATUS_LICENSE: &str = "CC BY 4.0";
 
 const CANVAS_W: i32 = 880;
 const LEFT: i32 = 56;
@@ -28,6 +32,7 @@ const RENDER_SCALE: f32 = 2.0; // 1760px-wide PNG
 const PAPER: &str = "#F8F9F5";
 const INK: &str = "#19232C";
 const PAYLOAD_INK: &str = "#2A6B62";
+const CREDIT_INK: &str = "#00665F";
 const SECONDARY: &str = "#4C5965";
 const SECTION_RULE: &str = "#AEB8C0";
 const ROW_RULE: &str = "#D7DDE2";
@@ -306,7 +311,7 @@ impl DashboardRenderer {
     /// Generate SVG markup with an explicit bottom strip (useful for previews and tests).
     pub fn build_svg_with_strip(
         &self,
-        generation: u64,
+        _generation: u64,
         records: &[&SatRecord],
         strip: &BottomStrip,
         now: DateTime<Utc>,
@@ -325,7 +330,17 @@ impl DashboardRenderer {
 
         let end = self.push_bottom_strip(&mut elements, strip, y);
         elements.push(self.svg_text(
-            &format!("rinko bot · #{:03}", generation),
+            &format!("{AMSAT_STATUS_CREDIT} · {AMSAT_STATUS_LICENSE}"),
+            LEFT,
+            end + 42,
+            19,
+            CREDIT_INK,
+            &self.sans_family,
+            400,
+            "start",
+        ));
+        elements.push(self.svg_text(
+            "rinko bot",
             RIGHT,
             end + 42,
             19,
@@ -1485,11 +1500,14 @@ mod tests {
         }];
 
         let renderer = DashboardRenderer::new(Path::new("../../assets/fonts"));
+        let footer = "Satellite status data: AMSAT, https://status.amsat.org · CC BY 4.0";
 
         let svg_news = renderer.build_svg("ISS", 42, &[&rec], &ticker, now);
         assert!(svg_news.contains("AMSAT status"));
         assert!(svg_news.contains("Dispatch · 24h"));
-        assert!(svg_news.contains("rinko bot · #042"));
+        assert!(svg_news.contains(footer));
+        assert!(svg_news.lines().any(|line| line.contains(footer) && line.contains(CREDIT_INK)));
+        assert!(!svg_news.contains("#042"));
         assert!(svg_news.contains("#F8F9F5"));
         assert!(svg_news.contains("#648FFF"));
         assert!(svg_news.contains("Telemetry · ASRTU · Repeater on · CTCSS 67.0 Hz · 8m ago"));
@@ -1500,7 +1518,8 @@ mod tests {
 
         let svg_quote = renderer.build_svg("ISS", 43, &[&rec], &[], now);
         assert!(svg_quote.contains("Quote"));
-        assert!(svg_quote.contains("rinko bot · #043"));
+        assert!(svg_quote.contains(footer));
+        assert!(!svg_quote.contains("#043"));
         let png_quote = renderer.render_png("ISS", 43, &[&rec], &[], now).unwrap();
         assert!(png_quote.len() > 4096);
         assert_eq!(&png_quote[..8], b"\x89PNG\r\n\x1a\n");

@@ -9,7 +9,7 @@ use rinko_proto::v1::{
 use uuid::Uuid;
 
 use crate::media::MediaStore;
-use crate::render::{DashboardRenderer, TickerEntry};
+use crate::render::{AMSAT_STATUS_CREDIT, AMSAT_STATUS_LICENSE, DashboardRenderer, TickerEntry};
 use crate::store::RinkoStore;
 
 pub const COMMAND_MANIFEST_VERSION: u64 = 1;
@@ -80,6 +80,13 @@ impl CommandRegistry {
             };
             lines.push(format!("- {}{}: {}", spec.usage, aliases, spec.description));
         }
+        lines.extend([
+            String::new(),
+            "Data credits".to_string(),
+            AMSAT_STATUS_CREDIT.to_string(),
+            format!("License: {AMSAT_STATUS_LICENSE}, https://creativecommons.org/licenses/by/4.0/"),
+            "Changes by Rinko: Normalized satellite labels, selected recent reports, and summarized activity by hour.".to_string(),
+        ]);
         text_reply(true, lines.join("\n"))
     }
 
@@ -101,7 +108,7 @@ impl CommandRegistry {
             Outcome::Hits(hits) => {
                 let records: Vec<&SatRecord> = hits.iter().map(|h| h.entry).collect();
                 let now = Utc::now();
-                let fallback_text = format_text_summary(&records, snap.generation, now);
+                let fallback_text = format_text_summary(&records, now);
 
                 // Pull up to 3 recent (24h) serious intel entries linked to these satellites.
                 let sat_keys: Vec<String> = records.iter().map(|r| r.key.encode()).collect();
@@ -196,11 +203,7 @@ fn parse_command(input: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn format_text_summary(
-    records: &[&SatRecord],
-    generation: u64,
-    now: chrono::DateTime<Utc>,
-) -> String {
+fn format_text_summary(records: &[&SatRecord], now: chrono::DateTime<Utc>) -> String {
     let mut out = Vec::new();
     for rec in records {
         let latest = rec
@@ -216,9 +219,14 @@ fn format_text_summary(
                 )
             })
             .unwrap_or_else(|| "no recent reports".to_string());
-        out.push(format!("{} [{}]: {}", rec.primary_label, rec.key.encode(), latest));
+        out.push(format!(
+            "{} [{}]: {}",
+            rec.primary_label,
+            rec.key.encode(),
+            latest
+        ));
     }
-    out.push(format!("(snapshot gen {})", generation));
+    out.push(format!("{AMSAT_STATUS_CREDIT} · {AMSAT_STATUS_LICENSE}"));
     out.join("\n")
 }
 
@@ -312,5 +320,16 @@ mod tests {
 
         let help = reg.handle_text("/help").await;
         assert!(help.success);
+        match help.blocks[0].kind.as_ref().unwrap() {
+            reply_block::Kind::Text(t) => {
+                assert!(t.content.contains(AMSAT_STATUS_CREDIT));
+                assert!(
+                    t.content
+                        .contains("https://creativecommons.org/licenses/by/4.0/")
+                );
+                assert!(t.content.contains("Changes by Rinko"));
+            }
+            _ => panic!("expected text reply"),
+        }
     }
 }
