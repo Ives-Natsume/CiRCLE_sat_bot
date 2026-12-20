@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use crate::{AmsatReport, ReportStatus, SatKey};
 
-const AMSAT_STATUS_URL: &str = "https://www.amsat.org/status/";
-const AMSAT_API_URL: &str = "https://www.amsat.org/status/api/v1/sat_info.php";
+const AMSAT_STATUS_URL: &str = "https://status.amsat.org/";
+const AMSAT_API_URL: &str = "https://status.amsat.org/api/v1/sat_info.php";
 const REPORT_MAX_RETRIES: u32 = 2;
 const LABEL_MAX_RETRIES: u32 = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -259,6 +259,18 @@ mod tests {
         let config = format!("{:?}", client_builder());
         assert!(config.contains(USER_AGENT));
         assert!(config.contains("timeout: 20s"));
+    }
+
+    #[test]
+    fn amsat_endpoints_use_the_migrated_host_directly() {
+        assert_eq!(AMSAT_STATUS_URL, "https://status.amsat.org/");
+        assert_eq!(AMSAT_API_URL, "https://status.amsat.org/api/v1/sat_info.php");
+        let client = client_builder().build().unwrap();
+        let request = report_request(&client, AMSAT_API_URL, "ISS_[FM]", 2)
+            .build()
+            .unwrap();
+        assert_eq!(request.url().host_str(), Some("status.amsat.org"));
+        assert_eq!(request.url().path(), "/api/v1/sat_info.php");
     }
 
     #[test]
